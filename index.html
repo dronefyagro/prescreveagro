@@ -298,7 +298,7 @@ tbody tr:hover{background:#F7F6EC;}
 
   <div class="main">
     <div id="pageContent"><div class="loading">Carregando cadastros…</div></div>
-    <footer class="version-footer">Prescreve Agro · PA1.6.2</footer>
+    <footer class="version-footer">Prescreve Agro · PA1.6.3</footer>
   </div>
 </div>
 
@@ -314,7 +314,7 @@ const MODULE_GROUPS = [
   {label:"Base cadastral", keys:["clientes","fazendas","talhoes"]},
   {label:"Catálogo", keys:["produtos","pragasDoencas","consultaTecnica","responsaveis"]},
   {label:"Documentos", keys:["receituarios","diretrizes"]},
-  {label:"Administração", keys:["admin","usuarios"], adminOnly:true},
+  {label:"Administração", keys:["admin","trts","usuarios"], adminOnly:true},
 ];
 const MODULES = {
   clientes: {label:"Clientes", icon:"👤"},
@@ -327,6 +327,7 @@ const MODULES = {
   receituarios: {label:"Receituário Agronômico", icon:"📋"},
   diretrizes: {label:"Diretrizes Operacionais", icon:"📐", singleton:true},
   admin: {label:"Painel Administrativo", icon:"🛡️", singleton:true, virtual:true, adminOnly:true},
+  trts: {label:"Controle de TRT", icon:"📑", singleton:true, virtual:true, adminOnly:true},
   usuarios: {label:"Usuários", icon:"🔑", adminOnly:true},
 };
 const DEFAULT_DIRETRIZES = {
@@ -739,6 +740,7 @@ const pageDescriptions = {
   consultaTecnica:"Consulta de produtos químicos e agentes biológicos para apoio ao manejo integrado de pragas.",
   responsaveis:"Profissionais responsáveis técnicos e seus registros CFTA/CREA.",
   receituarios:"Receituário agronômico formal: vincula cliente → fazenda → talhões, produtos recomendados com dose e o responsável técnico emitente.",
+  trts:"Acompanhamento automático das TRT utilizadas nos receituários. Ao completar 50 emissões, a TRT recebe baixa e não pode mais ser usada.",
   usuarios:"Contas de acesso à plataforma. Papel Administrador libera o Painel Administrativo e a gestão de usuários.",
 };
 
@@ -748,6 +750,7 @@ function renderPage(){
   if(activeModule === "consultaTecnica"){ renderConsultaTecnicaPage(); return; }
   if(activeModule === "diretrizes"){ renderDiretrizesPage(); return; }
   if(activeModule === "admin"){ renderAdminDashboard(); return; }
+  if(activeModule === "trts"){ renderTrtControlPage(); return; }
 
   const mod = MODULES[activeModule];
   const def = FORMS[activeModule];
@@ -965,6 +968,92 @@ async function deleteRecord(moduleKey, id){
   showToast("Registro excluído.");
 }
 
+/* ===================== CONTROLE DE TRT ===================== */
+const ART_TRT_LIMITE = 50;
+function normalizeArtTrt(value){
+  return String(value||"").trim().toLowerCase().replace(/\s+/g," ");
+}
+function getTrtControlRows(){
+  const map = {};
+  DB.receituarios.forEach(r=>{
+    const label = String(r.artTrt||"").trim();
+    const key = normalizeArtTrt(label);
+    if(!key) return;
+    if(!map[key]) map[key] = { key, label, receituarios:[], responsavelIds:new Set(), primeiraEmissao:"", ultimaEmissao:"" };
+    const item = map[key];
+    item.receituarios.push(r);
+    if(r.responsavelId) item.responsavelIds.add(r.responsavelId);
+    const data = r.dataEmissao || "";
+    if(data && (!item.primeiraEmissao || data < item.primeiraEmissao)) item.primeiraEmissao = data;
+    if(data && (!item.ultimaEmissao || data > item.ultimaEmissao)) item.ultimaEmissao = data;
+  });
+  return Object.values(map).map(item=>{
+    const total = item.receituarios.length;
+    return {...item, total, saldo:Math.max(0,ART_TRT_LIMITE-total), baixada:total>=ART_TRT_LIMITE};
+  }).sort((a,b)=>Number(b.baixada)-Number(a.baixada) || b.total-a.total || a.label.localeCompare(b.label,"pt-BR"));
+}
+function trtStatusHtml(row){
+  if(row.baixada) return `<span style="color:var(--rust);font-weight:700;">Baixada automaticamente</span>`;
+  if(row.saldo<=5) return `<span style="color:var(--amber);font-weight:700;">Atenção — restam ${row.saldo}</span>`;
+  return `<span style="color:var(--green);font-weight:700;">Ativa</span>`;
+}
+function renderTrtControlPage(){
+  const rows = getTrtControlRows();
+  const ativas = rows.filter(r=>!r.baixada).length;
+  const baixadas = rows.filter(r=>r.baixada).length;
+  const proximas = rows.filter(r=>!r.baixada && r.saldo<=5).length;
+  document.getElementById('pageContent').innerHTML = `
+    <div class="pagehead">
+      <div>
+        <h1>📑 Controle de TRT</h1>
+        <p>${pageDescriptions.trts}</p>
+      </div>
+    </div>
+    <div class="shared-note">O controle é calculado pelos receituários emitidos. A 50ª emissão dá baixa automática na TRT; uma 51ª emissão fica bloqueada.</div>
+    <div class="stat-grid">
+      <div class="stat-card"><div class="n">${ativas}</div><div class="l">TRT ativas</div></div>
+      <div class="stat-card"><div class="n">${proximas}</div><div class="l">Próximas do limite</div></div>
+      <div class="stat-card"><div class="n">${baixadas}</div><div class="l">TRT baixadas</div></div>
+    </div>
+    ${rows.length===0 ? `<div class="tablewrap"><div class="empty"><b>Nenhuma TRT utilizada</b>As TRT aparecerão aqui automaticamente após a emissão dos receituários.</div></div>` : `
+      <div class="tablewrap"><table>
+        <thead><tr><th>TRT</th><th>Responsável técnico</th><th>Utilização</th><th>Saldo</th><th>Primeira emissão</th><th>Última emissão</th><th>Status</th><th>Ações</th></tr></thead>
+        <tbody>${rows.map(row=>`<tr>
+          <td class="mono">${esc(row.label)}</td>
+          <td>${[...row.responsavelIds].map(id=>respLabel(id)).join('<br>')||'—'}</td>
+          <td class="mono">${row.total} / ${ART_TRT_LIMITE}</td>
+          <td class="mono">${row.saldo}</td>
+          <td>${row.primeiraEmissao?fmtDate(row.primeiraEmissao):'—'}</td>
+          <td>${row.ultimaEmissao?fmtDate(row.ultimaEmissao):'—'}</td>
+          <td>${trtStatusHtml(row)}</td>
+          <td><button class="btn btn-ghost btn-sm" onclick="openTrtDetails('${encodeURIComponent(row.key)}')">Ver receituários</button></td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+    `}
+  `;
+}
+function openTrtDetails(encodedKey){
+  const key = decodeURIComponent(encodedKey);
+  const row = getTrtControlRows().find(item=>item.key===key);
+  if(!row) return;
+  document.getElementById('modalBody').className = 'modal wide';
+  document.getElementById('modalBody').innerHTML = `
+    <h2>TRT ${esc(row.label)}</h2>
+    <div class="msub">${row.total} de ${ART_TRT_LIMITE} emissões · ${row.baixada?'Baixada automaticamente':'Saldo disponível: '+row.saldo}</div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Receituário</th><th>Cliente</th><th>Responsável</th><th>Emissão</th></tr></thead>
+      <tbody>${row.receituarios.slice().sort((a,b)=>String(b.dataEmissao||'').localeCompare(String(a.dataEmissao||''))).map(r=>`<tr>
+        <td class="mono">${esc(r.numero)||'—'}</td>
+        <td>${clienteLabel(receituarioClienteId(r))}</td>
+        <td>${respLabel(r.responsavelId)}</td>
+        <td>${fmtDate(r.dataEmissao)}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeForm()">Fechar</button></div>
+  `;
+  document.getElementById('overlay').classList.add('open');
+}
+
 /* ===================== ADMIN DASHBOARD ===================== */
 function renderAdminDashboard(){
   const clientesAtendidosIds = new Set(DB.receituarios.map(r=>receituarioClienteId(r)).filter(Boolean));
@@ -986,15 +1075,7 @@ function renderAdminDashboard(){
   ];
   const recentes = DB.receituarios.slice(-5).reverse();
 
-  // Controle de ART/TRT: agrupa receituários por número informado (mesma normalização usada no formulário/limite)
-  const artTrtMap = {};
-  DB.receituarios.forEach(r=>{
-    const raw = (r.artTrt||"—").trim();
-    const key = raw.toLowerCase();
-    if(!artTrtMap[key]) artTrtMap[key] = { label: raw, count: 0 };
-    artTrtMap[key].count += 1;
-  });
-  const artTrtRows = Object.values(artTrtMap).sort((a,b)=>b.count-a.count);
+  const artTrtRows = getTrtControlRows();
 
   document.getElementById('pageContent').innerHTML = `
     <div class="pagehead">
@@ -1011,20 +1092,20 @@ function renderAdminDashboard(){
       `).join('')}
     </div>
 
-    <div class="section-label" style="margin-top:6px;"><h2 style="font-family:'Montserrat',sans-serif;font-weight:600;font-size:18px;margin:0;">Controle de ART/TRT (limite de ${ART_TRT_LIMITE} receituários por registro)</h2></div>
+    <div class="section-label" style="margin-top:6px;display:flex;align-items:center;justify-content:space-between;gap:12px;"><h2 style="font-family:'Montserrat',sans-serif;font-weight:600;font-size:18px;margin:0;">Controle de ART/TRT (limite de ${ART_TRT_LIMITE} receituários por registro)</h2><button class="btn btn-ghost btn-sm" onclick="setModule('trts')">Abrir controle completo</button></div>
     ${artTrtRows.length===0 ? `<div class="tablewrap"><div class="empty">Nenhum receituário emitido ainda.</div></div>` : `
       <div class="tablewrap">
         <table>
           <thead><tr><th>ART/TRT</th><th>Receituários emitidos</th><th>Status</th></tr></thead>
           <tbody>
-            ${artTrtRows.map(({label,count})=>{
+            ${artTrtRows.map(({label,total,baixada,saldo})=>{
               let status, color;
-              if(count >= ART_TRT_LIMITE){ status="Limite atingido"; color="var(--rust)"; }
-              else if(count >= ART_TRT_LIMITE-5){ status="Atenção — próximo do limite"; color="var(--amber)"; }
+              if(baixada){ status="Baixada automaticamente"; color="var(--rust)"; }
+              else if(saldo <= 5){ status=`Atenção — restam ${saldo}`; color="var(--amber)"; }
               else { status="Regular"; color="var(--green)"; }
               return `<tr>
                 <td class="mono">${esc(label)}</td>
-                <td class="mono">${count} / ${ART_TRT_LIMITE}</td>
+                <td class="mono">${total} / ${ART_TRT_LIMITE}</td>
                 <td style="color:${color};font-weight:600;">${status}</td>
               </tr>`;
             }).join('')}
@@ -1400,11 +1481,10 @@ function removeProdRow(fazendaId, listKey, idx){
   renderProdRows(fazendaId, listKey);
 }
 
-const ART_TRT_LIMITE = 50;
 function countReceituariosByArtTrt(artTrt, excludeId){
   if(!artTrt) return 0;
-  const alvo = artTrt.trim().toLowerCase();
-  return DB.receituarios.filter(r => r.id!==excludeId && (r.artTrt||"").trim().toLowerCase()===alvo).length;
+  const alvo = normalizeArtTrt(artTrt);
+  return DB.receituarios.filter(r => r.id!==excludeId && normalizeArtTrt(r.artTrt)===alvo).length;
 }
 function updateArtTrtStatus(){
   const el = document.getElementById('rec_artTrtStatus');
@@ -1417,7 +1497,10 @@ function updateArtTrtStatus(){
   el.textContent = `${proximo} de ${ART_TRT_LIMITE} receituários com este ART/TRT`;
   if(proximo > ART_TRT_LIMITE){
     el.style.color = "var(--rust)";
-    el.textContent += " — LIMITE ULTRAPASSADO, renove o ART/TRT";
+    el.textContent += " — TRT BAIXADA, informe uma nova TRT";
+  } else if(proximo === ART_TRT_LIMITE){
+    el.style.color = "var(--rust)";
+    el.textContent += " — esta emissão dará baixa automática na TRT";
   } else if(proximo >= ART_TRT_LIMITE - 5){
     el.style.color = "var(--amber)";
     el.textContent += " — próximo do limite";
@@ -1569,8 +1652,10 @@ async function saveReceituario(){
 
   const usadosArtTrt = countReceituariosByArtTrt(recForm.artTrt, editingId);
   if(usadosArtTrt + 1 > ART_TRT_LIMITE){
-    const seguir = confirm(`Este ART/TRT já emitiu ${usadosArtTrt} receituários — o limite de ${ART_TRT_LIMITE} foi atingido. Recomenda-se renovar o ART/TRT antes de emitir novos. Deseja salvar mesmo assim?`);
-    if(!seguir) return;
+    showToast(`Esta TRT já atingiu ${ART_TRT_LIMITE} receituários e está baixada. Informe uma nova TRT.`);
+    const input = document.getElementById('rec_artTrt');
+    if(input){ input.focus(); input.select(); }
+    return;
   }
 
   const round2 = v => Math.round(v*100)/100;
