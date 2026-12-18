@@ -298,7 +298,7 @@ tbody tr:hover{background:#F7F6EC;}
 
   <div class="main">
     <div id="pageContent"><div class="loading">Carregando cadastros…</div></div>
-    <footer class="version-footer">Prescreve Agro · PA1.6.4</footer>
+    <footer class="version-footer">Prescreve Agro · PA1.6.5</footer>
   </div>
 </div>
 
@@ -975,11 +975,21 @@ function normalizeArtTrt(value){
 }
 function getTrtControlRows(){
   const map = {};
+  DB.responsaveis.forEach(resp=>{
+    (resp.trts||[]).forEach(reg=>{
+      const label = String(reg.numero||"").trim();
+      const key = normalizeArtTrt(label);
+      if(!key) return;
+      if(!map[key]) map[key] = { key, label, receituarios:[], responsavelIds:new Set(), primeiraEmissao:"", ultimaEmissao:"", baixadaEm:"", baixadaPor:"", cadastrada:true };
+      map[key].responsavelIds.add(resp.id);
+      map[key].cadastrada = true;
+    });
+  });
   DB.receituarios.forEach(r=>{
     const label = String(r.artTrt||"").trim();
     const key = normalizeArtTrt(label);
     if(!key) return;
-    if(!map[key]) map[key] = { key, label, receituarios:[], responsavelIds:new Set(), primeiraEmissao:"", ultimaEmissao:"", baixadaEm:"", baixadaPor:"" };
+    if(!map[key]) map[key] = { key, label, receituarios:[], responsavelIds:new Set(), primeiraEmissao:"", ultimaEmissao:"", baixadaEm:"", baixadaPor:"", cadastrada:false };
     const item = map[key];
     item.receituarios.push(r);
     if(r.responsavelId) item.responsavelIds.add(r.responsavelId);
@@ -1014,6 +1024,7 @@ function renderTrtControlPage(){
         <h1>📑 Controle de TRT</h1>
         <p>${pageDescriptions.trts}</p>
       </div>
+      <button class="btn btn-primary" onclick="openNewTrtForm()">+ Nova TRT</button>
     </div>
     <div class="shared-note">O controle é calculado pelos receituários emitidos. Ao atingir 50 emissões, o administrador poderá baixar a TRT; uma 51ª emissão fica bloqueada.</div>
     <div class="stat-grid">
@@ -1064,6 +1075,38 @@ function openTrtDetails(encodedKey){
   `;
   document.getElementById('overlay').classList.add('open');
 }
+function openNewTrtForm(){
+  document.getElementById('modalBody').className = 'modal';
+  document.getElementById('modalBody').innerHTML = `
+    <h2>Adicionar nova TRT</h2>
+    <div class="msub">Cadastre a TRT antes de utilizá-la nos receituários.</div>
+    <div class="formgrid one">
+      <div class="f"><label>Número da TRT <span class="req">*</span></label><input type="text" id="trt_new_numero" placeholder="ex: BR20260709950"></div>
+      <div class="f"><label>Responsável técnico <span class="req">*</span></label><select id="trt_new_responsavel"><option value="">Selecione...</option>${DB.responsaveis.map(r=>`<option value="${r.id}">${esc(r.nome)} · ${esc(r.tipoRegistro)} ${esc(r.numeroRegistro)}</option>`).join('')}</select></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeForm()">Cancelar</button>
+      <button class="btn btn-primary" onclick="saveNewTrt()">Salvar</button>
+    </div>
+  `;
+  document.getElementById('overlay').classList.add('open');
+  setTimeout(()=>document.getElementById('trt_new_numero')?.focus(),50);
+}
+async function saveNewTrt(){
+  const numeroInput = document.getElementById('trt_new_numero');
+  const responsavelInput = document.getElementById('trt_new_responsavel');
+  const numero = String(numeroInput?.value||"").trim();
+  const responsavelId = responsavelInput?.value || "";
+  if(!numero){ showToast("Informe o número da TRT."); numeroInput?.focus(); return; }
+  if(!responsavelId){ showToast("Selecione o responsável técnico."); responsavelInput?.focus(); return; }
+  if(getTrtControlRows().some(row=>row.key===normalizeArtTrt(numero))){ showToast("Esta TRT já está cadastrada ou sendo utilizada."); numeroInput?.focus(); return; }
+  const previous = DB.responsaveis;
+  const criadoEm = new Date().toISOString();
+  DB.responsaveis = previous.map(resp=>resp.id===responsavelId ? {...resp,trts:[...(resp.trts||[]),{id:uid(),numero,criadoEm,criadoPor:currentUser?.nome||"Administrador"}]} : resp);
+  try{ await persist("responsaveis"); }
+  catch(_){ DB.responsaveis = previous; return; }
+  closeForm(); renderPage(); showToast("Nova TRT adicionada com sucesso.");
+}
 function openTrtEdit(encodedKey){
   const key = decodeURIComponent(encodedKey);
   const row = getTrtControlRows().find(item=>item.key===key);
@@ -1099,10 +1142,25 @@ async function saveTrtEdit(encodedKey){
       return;
     }
   }
-  const previous = DB.receituarios;
-  DB.receituarios = previous.map(r=>normalizeArtTrt(r.artTrt)===oldKey ? {...r,artTrt:novoNumero} : r);
-  try{ await persist("receituarios"); }
-  catch(_){ DB.receituarios = previous; return; }
+  const previousReceituarios = DB.receituarios;
+  const previousResponsaveis = DB.responsaveis;
+  const hasReceituarios = previousReceituarios.some(r=>normalizeArtTrt(r.artTrt)===oldKey);
+  const hasCadastro = previousResponsaveis.some(resp=>(resp.trts||[]).some(reg=>normalizeArtTrt(reg.numero)===oldKey));
+  DB.receituarios = previousReceituarios.map(r=>normalizeArtTrt(r.artTrt)===oldKey ? {...r,artTrt:novoNumero} : r);
+  DB.responsaveis = previousResponsaveis.map(resp=>({...resp,trts:(resp.trts||[]).map(reg=>normalizeArtTrt(reg.numero)===oldKey ? {...reg,numero:novoNumero} : reg)}));
+  let receituariosSaved = false;
+  try{
+    if(hasReceituarios){ await persist("receituarios"); receituariosSaved = true; }
+    if(hasCadastro) await persist("responsaveis");
+  }catch(_){
+    if(receituariosSaved){
+      DB.receituarios = previousReceituarios;
+      try{ await persist("receituarios"); }catch(__){}
+    }
+    DB.receituarios = previousReceituarios;
+    DB.responsaveis = previousResponsaveis;
+    return;
+  }
   closeForm(); renderPage(); showToast("TRT atualizada com sucesso.");
 }
 async function baixarTrt(encodedKey){
