@@ -298,7 +298,7 @@ tbody tr:hover{background:#F7F6EC;}
 
   <div class="main">
     <div id="pageContent"><div class="loading">Carregando cadastros…</div></div>
-    <footer class="version-footer">Prescreve Agro · PA1.6.3</footer>
+    <footer class="version-footer">Prescreve Agro · PA1.6.4</footer>
   </div>
 </div>
 
@@ -740,7 +740,7 @@ const pageDescriptions = {
   consultaTecnica:"Consulta de produtos químicos e agentes biológicos para apoio ao manejo integrado de pragas.",
   responsaveis:"Profissionais responsáveis técnicos e seus registros CFTA/CREA.",
   receituarios:"Receituário agronômico formal: vincula cliente → fazenda → talhões, produtos recomendados com dose e o responsável técnico emitente.",
-  trts:"Acompanhamento automático das TRT utilizadas nos receituários. Ao completar 50 emissões, a TRT recebe baixa e não pode mais ser usada.",
+  trts:"Acompanhamento das TRT utilizadas nos receituários. Ao completar 50 emissões, a TRT fica disponível para baixa administrativa e não pode mais ser usada.",
   usuarios:"Contas de acesso à plataforma. Papel Administrador libera o Painel Administrativo e a gestão de usuários.",
 };
 
@@ -979,29 +979,35 @@ function getTrtControlRows(){
     const label = String(r.artTrt||"").trim();
     const key = normalizeArtTrt(label);
     if(!key) return;
-    if(!map[key]) map[key] = { key, label, receituarios:[], responsavelIds:new Set(), primeiraEmissao:"", ultimaEmissao:"" };
+    if(!map[key]) map[key] = { key, label, receituarios:[], responsavelIds:new Set(), primeiraEmissao:"", ultimaEmissao:"", baixadaEm:"", baixadaPor:"" };
     const item = map[key];
     item.receituarios.push(r);
     if(r.responsavelId) item.responsavelIds.add(r.responsavelId);
     const data = r.dataEmissao || "";
     if(data && (!item.primeiraEmissao || data < item.primeiraEmissao)) item.primeiraEmissao = data;
     if(data && (!item.ultimaEmissao || data > item.ultimaEmissao)) item.ultimaEmissao = data;
+    if(r.trtBaixadaEm && (!item.baixadaEm || r.trtBaixadaEm > item.baixadaEm)){
+      item.baixadaEm = r.trtBaixadaEm;
+      item.baixadaPor = r.trtBaixadaPor || "";
+    }
   });
   return Object.values(map).map(item=>{
     const total = item.receituarios.length;
-    return {...item, total, saldo:Math.max(0,ART_TRT_LIMITE-total), baixada:total>=ART_TRT_LIMITE};
+    return {...item, total, saldo:Math.max(0,ART_TRT_LIMITE-total), baixada:Boolean(item.baixadaEm), elegivelBaixa:total===ART_TRT_LIMITE && !item.baixadaEm};
   }).sort((a,b)=>Number(b.baixada)-Number(a.baixada) || b.total-a.total || a.label.localeCompare(b.label,"pt-BR"));
 }
 function trtStatusHtml(row){
-  if(row.baixada) return `<span style="color:var(--rust);font-weight:700;">Baixada automaticamente</span>`;
+  if(row.baixada) return `<span style="color:var(--rust);font-weight:700;">Baixada</span>`;
+  if(row.elegivelBaixa) return `<span style="color:var(--amber);font-weight:700;">Aguardando baixa</span>`;
   if(row.saldo<=5) return `<span style="color:var(--amber);font-weight:700;">Atenção — restam ${row.saldo}</span>`;
   return `<span style="color:var(--green);font-weight:700;">Ativa</span>`;
 }
 function renderTrtControlPage(){
   const rows = getTrtControlRows();
-  const ativas = rows.filter(r=>!r.baixada).length;
+  const ativas = rows.filter(r=>!r.baixada && !r.elegivelBaixa).length;
   const baixadas = rows.filter(r=>r.baixada).length;
-  const proximas = rows.filter(r=>!r.baixada && r.saldo<=5).length;
+  const proximas = rows.filter(r=>!r.baixada && !r.elegivelBaixa && r.saldo<=5).length;
+  const aguardando = rows.filter(r=>r.elegivelBaixa).length;
   document.getElementById('pageContent').innerHTML = `
     <div class="pagehead">
       <div>
@@ -1009,10 +1015,11 @@ function renderTrtControlPage(){
         <p>${pageDescriptions.trts}</p>
       </div>
     </div>
-    <div class="shared-note">O controle é calculado pelos receituários emitidos. A 50ª emissão dá baixa automática na TRT; uma 51ª emissão fica bloqueada.</div>
+    <div class="shared-note">O controle é calculado pelos receituários emitidos. Ao atingir 50 emissões, o administrador poderá baixar a TRT; uma 51ª emissão fica bloqueada.</div>
     <div class="stat-grid">
       <div class="stat-card"><div class="n">${ativas}</div><div class="l">TRT ativas</div></div>
       <div class="stat-card"><div class="n">${proximas}</div><div class="l">Próximas do limite</div></div>
+      <div class="stat-card"><div class="n">${aguardando}</div><div class="l">Aguardando baixa</div></div>
       <div class="stat-card"><div class="n">${baixadas}</div><div class="l">TRT baixadas</div></div>
     </div>
     ${rows.length===0 ? `<div class="tablewrap"><div class="empty"><b>Nenhuma TRT utilizada</b>As TRT aparecerão aqui automaticamente após a emissão dos receituários.</div></div>` : `
@@ -1026,7 +1033,11 @@ function renderTrtControlPage(){
           <td>${row.primeiraEmissao?fmtDate(row.primeiraEmissao):'—'}</td>
           <td>${row.ultimaEmissao?fmtDate(row.ultimaEmissao):'—'}</td>
           <td>${trtStatusHtml(row)}</td>
-          <td><button class="btn btn-ghost btn-sm" onclick="openTrtDetails('${encodeURIComponent(row.key)}')">Ver receituários</button></td>
+          <td><div class="rowactions">
+            <button class="btn btn-ghost btn-sm" onclick="openTrtEdit('${encodeURIComponent(row.key)}')">Editar</button>
+            <button class="btn btn-ghost btn-sm" onclick="openTrtDetails('${encodeURIComponent(row.key)}')">Ver receituários</button>
+            ${row.elegivelBaixa ? `<button class="btn btn-danger btn-sm" onclick="baixarTrt('${encodeURIComponent(row.key)}')">Baixar</button>` : ''}
+          </div></td>
         </tr>`).join('')}</tbody>
       </table></div>
     `}
@@ -1039,7 +1050,7 @@ function openTrtDetails(encodedKey){
   document.getElementById('modalBody').className = 'modal wide';
   document.getElementById('modalBody').innerHTML = `
     <h2>TRT ${esc(row.label)}</h2>
-    <div class="msub">${row.total} de ${ART_TRT_LIMITE} emissões · ${row.baixada?'Baixada automaticamente':'Saldo disponível: '+row.saldo}</div>
+    <div class="msub">${row.total} de ${ART_TRT_LIMITE} emissões · ${row.baixada?'Baixada em '+new Date(row.baixadaEm).toLocaleString('pt-BR'):'Saldo disponível: '+row.saldo}</div>
     <div class="tablewrap"><table>
       <thead><tr><th>Receituário</th><th>Cliente</th><th>Responsável</th><th>Emissão</th></tr></thead>
       <tbody>${row.receituarios.slice().sort((a,b)=>String(b.dataEmissao||'').localeCompare(String(a.dataEmissao||''))).map(r=>`<tr>
@@ -1052,6 +1063,62 @@ function openTrtDetails(encodedKey){
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeForm()">Fechar</button></div>
   `;
   document.getElementById('overlay').classList.add('open');
+}
+function openTrtEdit(encodedKey){
+  const key = decodeURIComponent(encodedKey);
+  const row = getTrtControlRows().find(item=>item.key===key);
+  if(!row) return;
+  document.getElementById('modalBody').className = 'modal';
+  document.getElementById('modalBody').innerHTML = `
+    <h2>Editar TRT</h2>
+    <div class="msub">A correção será aplicada aos ${row.total} receituários vinculados. Os responsáveis e os documentos emitidos serão preservados.</div>
+    <div class="formgrid one"><div class="f">
+      <label>Número da TRT <span class="req">*</span></label>
+      <input type="text" id="trt_edit_numero" value="${esc(row.label)}" onkeydown="if(event.key==='Enter') saveTrtEdit('${encodeURIComponent(row.key)}')">
+    </div></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeForm()">Cancelar</button>
+      <button class="btn btn-primary" onclick="saveTrtEdit('${encodeURIComponent(row.key)}')">Salvar</button>
+    </div>
+  `;
+  document.getElementById('overlay').classList.add('open');
+  setTimeout(()=>document.getElementById('trt_edit_numero')?.focus(),50);
+}
+async function saveTrtEdit(encodedKey){
+  const oldKey = decodeURIComponent(encodedKey);
+  const input = document.getElementById('trt_edit_numero');
+  const novoNumero = String(input?.value||"").trim();
+  if(!novoNumero){ showToast("Informe o número da TRT."); input?.focus(); return; }
+  const newKey = normalizeArtTrt(novoNumero);
+  const current = getTrtControlRows().find(item=>item.key===oldKey);
+  if(!current){ showToast("TRT não encontrada. Atualize a página."); return; }
+  if(newKey!==oldKey){
+    const target = getTrtControlRows().find(item=>item.key===newKey);
+    if(target){
+      showToast("Já existe outra TRT com esse número.");
+      return;
+    }
+  }
+  const previous = DB.receituarios;
+  DB.receituarios = previous.map(r=>normalizeArtTrt(r.artTrt)===oldKey ? {...r,artTrt:novoNumero} : r);
+  try{ await persist("receituarios"); }
+  catch(_){ DB.receituarios = previous; return; }
+  closeForm(); renderPage(); showToast("TRT atualizada com sucesso.");
+}
+async function baixarTrt(encodedKey){
+  const key = decodeURIComponent(encodedKey);
+  const row = getTrtControlRows().find(item=>item.key===key);
+  if(!row) return;
+  if(row.total!==ART_TRT_LIMITE){ showToast(`A baixa só é permitida ao atingir ${ART_TRT_LIMITE} receituários.`); return; }
+  if(row.baixada){ showToast("Esta TRT já está baixada."); return; }
+  if(!confirm(`Confirmar a baixa da TRT ${row.label}? Esta ação será registrada nos ${ART_TRT_LIMITE} receituários vinculados.`)) return;
+  const previous = DB.receituarios;
+  const baixadaEm = new Date().toISOString();
+  const baixadaPor = currentUser ? currentUser.nome : "Administrador";
+  DB.receituarios = previous.map(r=>normalizeArtTrt(r.artTrt)===key ? {...r,trtBaixadaEm:baixadaEm,trtBaixadaPor:baixadaPor} : r);
+  try{ await persist("receituarios"); }
+  catch(_){ DB.receituarios = previous; return; }
+  renderPage(); showToast("TRT baixada com sucesso.");
 }
 
 /* ===================== ADMIN DASHBOARD ===================== */
@@ -1100,7 +1167,8 @@ function renderAdminDashboard(){
           <tbody>
             ${artTrtRows.map(({label,total,baixada,saldo})=>{
               let status, color;
-              if(baixada){ status="Baixada automaticamente"; color="var(--rust)"; }
+              if(baixada){ status="Baixada"; color="var(--rust)"; }
+              else if(total===ART_TRT_LIMITE){ status="Aguardando baixa"; color="var(--amber)"; }
               else if(saldo <= 5){ status=`Atenção — restam ${saldo}`; color="var(--amber)"; }
               else { status="Regular"; color="var(--green)"; }
               return `<tr>
@@ -1500,7 +1568,7 @@ function updateArtTrtStatus(){
     el.textContent += " — TRT BAIXADA, informe uma nova TRT";
   } else if(proximo === ART_TRT_LIMITE){
     el.style.color = "var(--rust)";
-    el.textContent += " — esta emissão dará baixa automática na TRT";
+    el.textContent += " — esta emissão atingirá o limite e habilitará a baixa da TRT";
   } else if(proximo >= ART_TRT_LIMITE - 5){
     el.style.color = "var(--amber)";
     el.textContent += " — próximo do limite";
