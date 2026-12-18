@@ -1,4 +1,4 @@
-const CACHE_NAME = "prescreve-agro-v13";
+const CACHE_NAME = "prescreve-agro-v14";
 const APP_SHELL = ["./", "./index.html", "./manifest.json", "./brand-symbol.svg", "./consulta-tecnica.js"];
 
 self.addEventListener("install", (event) => {
