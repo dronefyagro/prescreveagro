@@ -269,9 +269,10 @@ tbody tr:hover{background:#F7F6EC;}
     <div class="brand-slogan">Geração e gestão digital de prescrições e documentos técnicos.</div>
     <div class="login-error" id="loginConnWarning" style="display:none;"></div>
     <div class="login-error" id="loginError">Usuário ou senha inválidos.</div>
-    <div class="f"><label>Usuário</label><input type="text" id="loginUser" autocomplete="username"></div>
+    <div class="f"><label>E-mail</label><input type="email" id="loginUser" autocomplete="username" placeholder="seuemail@dominio.com"></div>
     <div class="f"><label>Senha</label><input type="password" id="loginPass" autocomplete="current-password" onkeydown="if(event.key==='Enter') tryLogin();"></div>
     <button class="btn btn-primary" onclick="tryLogin()">Entrar</button>
+    <button class="btn btn-ghost" style="margin-top:8px;" onclick="registerAccess()">Primeiro acesso</button>
     <div class="login-hint">Acesso interno da plataforma Prescreve Agro, operada pela Consultoria Dronefy-MAPCANA. Em caso de dúvida sobre suas credenciais, procure o administrador da plataforma.</div>
   </div>
 </div>
@@ -300,7 +301,7 @@ tbody tr:hover{background:#F7F6EC;}
 
   <div class="main">
     <div id="pageContent"><div class="loading">Carregando cadastros…</div></div>
-    <footer class="version-footer">Prescreve Agro · PA1.6.7</footer>
+    <footer class="version-footer">Prescreve Agro · PA1.7.0</footer>
   </div>
 </div>
 
@@ -310,13 +311,14 @@ tbody tr:hover{background:#F7F6EC;}
 
 <div class="toast no-print" id="toast"><span class="dot"></span><span id="toastMsg"></span></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 /* ===================== STATE & STORAGE ===================== */
 const MODULE_GROUPS = [
   {label:"Base cadastral", keys:["clientes","fazendas","talhoes"]},
   {label:"Catálogo", keys:["produtos","pragasDoencas","consultaTecnica","responsaveis"]},
   {label:"Documentos", keys:["receituarios","diretrizes"]},
-  {label:"Administração", keys:["admin","trts","usuarios"], adminOnly:true},
+  {label:"Administração", keys:["admin","trts"], adminOnly:true},
 ];
 const MODULES = {
   clientes: {label:"Clientes", icon:"👤"},
@@ -447,76 +449,91 @@ async function persist(key){
   }
 }
 
-/* ===================== DATA API (Google Apps Script backend) ===================== */
-// Preencha com a URL do seu App da Web do Apps Script (veja Code.gs).
-// Enquanto estiver vazia, o app roda apenas localmente nesta aba/sessão.
-const API_BASE_URL = "https://script.google.com/macros/s/AKfycbw0Jk8cqjxMJUCknl2QJyVrk8vR2eLAUddI1FyYUc_H9HwZrKQALxYDxT9AFlOhHa0nLw/exec";
+/* ===================== DATA API (Supabase PostgreSQL + Auth) ===================== */
+const SUPABASE_URL = "https://khpffvbdjgjbpatkjurg.supabase.co";
+const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_jjKstdTYQeWUzqcr46b8jA_AGj84Ubm";
+const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+  auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}
+});
 
-let __localFallback = {};
-async function apiRequest_(payload){
-  if(!API_BASE_URL || API_BASE_URL.startsWith("COLE_AQUI")) throw Object.assign(new Error("API não configurada"),{code:"api_not_configured"});
-  let res;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(()=>controller.abort(), 20000);
-  try{
-    res = await fetch(API_BASE_URL, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify(payload),
-      signal: controller.signal
-    });
-  }catch(error){
-    const code = error && error.name==="AbortError" ? "timeout_error" : "network_error";
-    throw Object.assign(new Error(code==="timeout_error" ? "Tempo de resposta excedido" : "Falha de conexão"),{code});
-  }finally{
-    clearTimeout(timeoutId);
-  }
-  let data;
-  try{ data = await res.json(); }
-  catch(_){ throw Object.assign(new Error("Resposta inválida do servidor"),{code:"invalid_response"}); }
-  if(!data.ok) throw Object.assign(new Error(data.error||"api_error"),{code:data.error||"api_error",data});
-  return data;
+function supabaseError_(error, fallback="server_error"){
+  const code = error?.code === "PGRST116" ? "conflict" : fallback;
+  return Object.assign(new Error(error?.message||code),{code,details:error});
 }
 async function apiGet_(key){
-  return apiRequest_({action:"get", token:API_SESSION_TOKEN, key});
+  const {data,error} = await supabaseClient.from("migration_staging")
+    .select("payload,version").eq("dataset",key).single();
+  if(error) throw supabaseError_(error);
+  return {value:JSON.stringify(data.payload),version:Number(data.version)};
 }
-async function apiSet_(key, value, expectedVersion){
-  return apiRequest_({action:"set", token:API_SESSION_TOKEN, key, value, expectedVersion});
+async function apiSet_(key,value,expectedVersion){
+  let parsed;
+  try{ parsed=JSON.parse(value); }
+  catch(_){ throw Object.assign(new Error("JSON inválido"),{code:"invalid_json"}); }
+  const recordCount=Array.isArray(parsed)?parsed.length:(parsed?1:0);
+  const {data,error} = await supabaseClient.from("migration_staging")
+    .update({payload:parsed,record_count:recordCount,version:Number(expectedVersion)+1,updated_at:new Date().toISOString()})
+    .eq("dataset",key).eq("version",Number(expectedVersion)).select("version").maybeSingle();
+  if(error) throw supabaseError_(error);
+  if(!data) throw Object.assign(new Error("Conflito de versão"),{code:"conflict"});
+  return {version:Number(data.version)};
 }
 
 /* ===================== AUTH ===================== */
 async function tryLogin(){
-  const u = document.getElementById('loginUser').value.trim();
+  const u = document.getElementById('loginUser').value.trim().toLowerCase();
   const p = document.getElementById('loginPass').value;
   const err = document.getElementById('loginError');
   err.classList.remove('show');
   try{
-    const auth = await apiRequest_({action:"login", username:u, password:p});
-    API_SESSION_TOKEN = auth.token;
-    currentUser = auth.user;
-    const hadError = await loadAll();
-    document.getElementById('loginScreen').style.display = 'none';
-    document.getElementById('appRoot').style.display = 'flex';
-    document.getElementById('userboxName').textContent = currentUser.nome;
-    document.getElementById('userboxRole').textContent = currentUser.papel;
-    activeModule = "clientes";
-    renderNav();
-    renderPage();
-    if(hadError) showToast("Alguns módulos não foram carregados e estão protegidos contra gravação.");
+    if(!u || !p) throw Object.assign(new Error("Preencha e-mail e senha"),{code:"invalid_credentials"});
+    const {data,error} = await supabaseClient.auth.signInWithPassword({email:u,password:p});
+    if(error) throw Object.assign(error,{code:"invalid_credentials"});
+    await completeSupabaseLogin_(data.session);
   }catch(e){
     const messages = {
-      invalid_credentials:"Usuário ou senha inválidos.",
-      too_many_attempts:"Muitas tentativas. Aguarde 10 minutos.",
+      invalid_credentials:"E-mail ou senha inválidos.",
+      inactive_user:"Acesso aguardando liberação do administrador.",
       network_error:"Sem conexão com o servidor.",
-      timeout_error:"O servidor demorou para responder. Tente novamente.",
-      api_not_configured:"API ainda não configurada."
+      server_error:"Não foi possível carregar seu perfil."
     };
     err.textContent = messages[e.code] || "Não foi possível entrar.";
     err.classList.add('show');
   }
 }
+async function completeSupabaseLogin_(session){
+  if(!session) throw Object.assign(new Error("Sessão ausente"),{code:"invalid_credentials"});
+  API_SESSION_TOKEN=session.access_token;
+  const {data:profile,error} = await supabaseClient.from("profiles")
+    .select("id,name,email,username,role,active,technical_responsible_id")
+    .eq("id",session.user.id).single();
+  if(error) throw Object.assign(error,{code:"server_error"});
+  if(!profile.active){ await supabaseClient.auth.signOut(); throw Object.assign(new Error("Inativo"),{code:"inactive_user"}); }
+  currentUser={id:profile.id,nome:profile.name,usuario:profile.username||profile.email,papel:profile.role,ativo:"Ativo",responsavelId:profile.technical_responsible_id||""};
+  const hadError=await loadAll();
+  document.getElementById('loginScreen').style.display='none';
+  document.getElementById('appRoot').style.display='flex';
+  document.getElementById('userboxName').textContent=currentUser.nome;
+  document.getElementById('userboxRole').textContent=currentUser.papel;
+  activeModule="clientes";
+  renderNav();renderPage();
+  if(hadError) showToast("Alguns módulos não foram carregados e estão protegidos contra gravação.");
+}
+async function registerAccess(){
+  const email=document.getElementById('loginUser').value.trim().toLowerCase();
+  const password=document.getElementById('loginPass').value;
+  const err=document.getElementById('loginError');
+  err.classList.remove('show');
+  if(!email || password.length<8){
+    err.textContent="Informe seu e-mail e uma senha com pelo menos 8 caracteres.";err.classList.add('show');return;
+  }
+  const {data,error}=await supabaseClient.auth.signUp({email,password,options:{data:{full_name:email.split('@')[0],username:email.split('@')[0]}}});
+  if(error){err.textContent=error.message;err.classList.add('show');return;}
+  if(data.session){await completeSupabaseLogin_(data.session);return;}
+  err.textContent="Cadastro recebido. Confirme o link enviado ao seu e-mail e depois entre.";err.classList.add('show');
+}
 async function logout(){
-  if(API_SESSION_TOKEN) apiRequest_({action:"logout",token:API_SESSION_TOKEN}).catch(()=>{});
+  await supabaseClient.auth.signOut().catch(()=>{});
   API_SESSION_TOKEN = "";
   currentUser = null;
   DB = { clientes:[], fazendas:[], talhoes:[], produtos:[], pragasDoencas:[], responsaveis:[], receituarios:[], diretrizes:null, usuarios:[] };
@@ -2108,8 +2125,12 @@ function openPrintView(id){
 }
 
 /* ===================== INIT ===================== */
-(function init(){
-  document.getElementById('loginScreen').style.display = 'flex';
+(async function init(){
+  document.getElementById('loginScreen').style.display='flex';
+  const {data}=await supabaseClient.auth.getSession();
+  if(data.session){
+    completeSupabaseLogin_(data.session).catch(()=>supabaseClient.auth.signOut());
+  }
 })();
 
 if("serviceWorker" in navigator){

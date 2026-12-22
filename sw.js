@@ -1,4 +1,4 @@
-const CACHE_NAME = "prescreve-agro-v16";
+const CACHE_NAME = "prescreve-agro-v17";
 const APP_SHELL = ["./", "./index.html", "./manifest.json", "./brand-symbol.svg", "./consulta-tecnica.js"];
 
 self.addEventListener("install", (event) => {
@@ -19,10 +19,10 @@ self.addEventListener("activate", (event) => {
 
 // App shell: network-first — sempre busca a versão mais nova primeiro.
 // Só usa o cache como reserva se a rede falhar (offline).
-// API calls (Google Apps Script) nunca passam pelo cache.
+// API calls do Supabase nunca passam pelo cache.
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  const isApi = url.hostname.includes("script.google.com");
+  const isApi = url.hostname.endsWith("supabase.co");
   if (isApi || event.request.method !== "GET") return;
 
   event.respondWith(
