@@ -221,19 +221,20 @@ function writeReceituariosRows_(records) {
 }
 
 function writeReceituariosRowsToSheet_(sheet, records) {
-  const previousLastRow = sheet.getLastRow();
-  if (previousLastRow > 1) {
-    sheet.getRange(2, 1, previousLastRow - 1, 4).clearContent();
-  }
-  if (!records.length) return;
-
+  const previousCount = Math.max(0, sheet.getLastRow() - 1);
   const now = new Date().toISOString();
   const rows = records.map(function(record) {
     const raw = JSON.stringify(record);
     if (raw.length > 48000) throw new Error("receituario_too_large");
     return [String(record.id), raw, now, version_(raw)];
   });
-  sheet.getRange(2, 1, rows.length, 4).setValues(rows);
+
+  // Primeiro grava o novo conjunto; só depois limpa linhas antigas excedentes.
+  // Assim uma falha de escrita não apaga previamente os registros existentes.
+  if (rows.length) sheet.getRange(2, 1, rows.length, 4).setValues(rows);
+  if (previousCount > rows.length) {
+    sheet.getRange(rows.length + 2, 1, previousCount - rows.length, 4).clearContent();
+  }
 }
 
 function requireSession_(token) {
