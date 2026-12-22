@@ -92,7 +92,14 @@ function getValue_(body, session) {
   if (key === "usuarios" && session.papel !== "Administrador") {
     return jsonResponse_({ok:false, error:"forbidden"});
   }
-  const value = readRaw_(key);
+
+  // Receituários usam armazenamento por linhas desde a PA1.6.7.
+  // A primeira leitura migra automaticamente o JSON legado de receituarios!A1,
+  // mantendo a célula original intacta como backup.
+  const value = key === "receituarios"
+    ? JSON.stringify(readReceituariosRows_(false))
+    : readRaw_(key);
+
   return jsonResponse_({ok:true, key:key, value:value || null, version:version_(value)});
 }
 
@@ -106,14 +113,32 @@ function setValue_(body, session) {
   if (Utilities.newBlob(value).getBytes().length > MAX_VALUE_BYTES) {
     return jsonResponse_({ok:false, error:"payload_too_large"});
   }
-  try { JSON.parse(value); }
+
+  let parsedValue;
+  try { parsedValue = JSON.parse(value); }
   catch (_) { return jsonResponse_({ok:false, error:"invalid_json"}); }
+
+  if (key === "receituarios") {
+    if (!Array.isArray(parsedValue)) return jsonResponse_({ok:false, error:"invalid_json"});
+    for (let i = 0; i < parsedValue.length; i++) {
+      const rowJson = JSON.stringify(parsedValue[i]);
+      if (!parsedValue[i] || !parsedValue[i].id) {
+        return jsonResponse_({ok:false, error:"receituario_without_id"});
+      }
+      // Margem de segurança abaixo do limite de 50.000 caracteres por célula.
+      if (rowJson.length > 48000) {
+        return jsonResponse_({ok:false, error:"receituario_too_large"});
+      }
+    }
+  }
 
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return jsonResponse_({ok:false, error:"busy"});
 
   try {
-    const current = readRaw_(key);
+    const current = key === "receituarios"
+      ? JSON.stringify(readReceituariosRows_(true))
+      : readRaw_(key);
     const currentVersion = version_(current);
     const expected = body.expectedVersion === undefined || body.expectedVersion === null
       ? null : String(body.expectedVersion);
@@ -122,12 +147,100 @@ function setValue_(body, session) {
       return jsonResponse_({ok:false, error:"conflict", currentVersion:currentVersion});
     }
 
-    const sheet = getSheet_(key, true);
-    sheet.getRange(1, 1).setValue(value);
-    SpreadsheetApp.flush();
+    if (key === "receituarios") {
+      writeReceituariosRows_(parsedValue);
+    } else {
+      const sheet = getSheet_(key, true);
+      sheet.getRange(1, 1).setValue(value);
+      SpreadsheetApp.flush();
+    }
     return jsonResponse_({ok:true, key:key, version:version_(value)});
   } finally {
     lock.releaseLock();
+  }
+}
+
+/**
+ * Retorna a aba normalizada de receituários.
+ * Se ainda não existir, cria receituarios_v2 e migra o JSON legado de
+ * receituarios!A1. A aba antiga não é alterada nem excluída.
+ */
+function ensureReceituariosSheet_(lockAlreadyHeld) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName("receituarios_v2");
+  if (sheet) return sheet;
+
+  let migrationLock = null;
+  if (!lockAlreadyHeld) {
+    migrationLock = LockService.getScriptLock();
+    if (!migrationLock.tryLock(10000)) throw new Error("busy_migration");
+  }
+
+  try {
+    sheet = ss.getSheetByName("receituarios_v2");
+    if (sheet) return sheet;
+
+    sheet = ss.insertSheet("receituarios_v2");
+    try {
+      sheet.getRange(1, 1, 1, 4).setValues([["ID", "JSON", "AtualizadoEm", "Hash"]]);
+      sheet.setFrozenRows(1);
+
+      const legacySheet = ss.getSheetByName("receituarios");
+      const legacyRaw = legacySheet ? String(legacySheet.getRange(1, 1).getValue() || "") : "";
+      if (legacyRaw) {
+        const legacyRecords = JSON.parse(legacyRaw);
+        if (!Array.isArray(legacyRecords)) throw new Error("invalid_legacy_receituarios");
+        writeReceituariosRowsToSheet_(sheet, legacyRecords);
+      }
+      SpreadsheetApp.flush();
+      return sheet;
+    } catch (migrationError) {
+      // Uma migração incompleta nunca deve se tornar a fonte oficial.
+      // A aba legada permanece intacta e a próxima leitura poderá tentar novamente.
+      ss.deleteSheet(sheet);
+      throw migrationError;
+    }
+  } finally {
+    if (migrationLock) migrationLock.releaseLock();
+  }
+}
+
+function readReceituariosRows_(lockAlreadyHeld) {
+  const sheet = ensureReceituariosSheet_(lockAlreadyHeld);
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  const values = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+  return values.filter(function(row) {
+    return row[0] || row[1];
+  }).map(function(row, index) {
+    if (!row[1]) throw new Error("empty_receituario_json_row_" + (index + 2));
+    const record = JSON.parse(String(row[1]));
+    if (!record.id) record.id = String(row[0] || "");
+    return record;
+  });
+}
+
+function writeReceituariosRows_(records) {
+  const sheet = ensureReceituariosSheet_(true);
+  writeReceituariosRowsToSheet_(sheet, records);
+  SpreadsheetApp.flush();
+}
+
+function writeReceituariosRowsToSheet_(sheet, records) {
+  const previousCount = Math.max(0, sheet.getLastRow() - 1);
+  const now = new Date().toISOString();
+  const rows = records.map(function(record) {
+    const raw = JSON.stringify(record);
+    if (raw.length > 48000) throw new Error("receituario_too_large");
+    return [String(record.id), raw, now, version_(raw)];
+  });
+
+  // Primeiro grava o novo conjunto; só depois limpa linhas antigas excedentes.
+  // Assim uma falha de escrita não apaga previamente os registros existentes.
+  if (rows.length) sheet.getRange(2, 1, rows.length, 4).setValues(rows);
+  if (previousCount > rows.length) {
+    sheet.getRange(rows.length + 2, 1, previousCount - rows.length, 4).clearContent();
   }
 }
 
