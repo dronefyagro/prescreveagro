@@ -527,7 +527,14 @@ async function registerAccess(){
   if(!email || password.length<8){
     err.textContent="Informe seu e-mail e uma senha com pelo menos 8 caracteres.";err.classList.add('show');return;
   }
-  const {data,error}=await supabaseClient.auth.signUp({email,password,options:{data:{full_name:email.split('@')[0],username:email.split('@')[0]}}});
+  const {data,error}=await supabaseClient.auth.signUp({
+    email,
+    password,
+    options:{
+      emailRedirectTo:window.location.origin,
+      data:{full_name:email.split('@')[0],username:email.split('@')[0]}
+    }
+  });
   if(error){err.textContent=error.message;err.classList.add('show');return;}
   if(data.session){await completeSupabaseLogin_(data.session);return;}
   err.textContent="Cadastro recebido. Confirme o link enviado ao seu e-mail e depois entre.";err.classList.add('show');
