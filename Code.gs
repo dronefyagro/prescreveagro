@@ -181,18 +181,25 @@ function ensureReceituariosSheet_(lockAlreadyHeld) {
     if (sheet) return sheet;
 
     sheet = ss.insertSheet("receituarios_v2");
-    sheet.getRange(1, 1, 1, 4).setValues([["ID", "JSON", "AtualizadoEm", "Hash"]]);
-    sheet.setFrozenRows(1);
+    try {
+      sheet.getRange(1, 1, 1, 4).setValues([["ID", "JSON", "AtualizadoEm", "Hash"]]);
+      sheet.setFrozenRows(1);
 
-    const legacySheet = ss.getSheetByName("receituarios");
-    const legacyRaw = legacySheet ? String(legacySheet.getRange(1, 1).getValue() || "") : "";
-    if (legacyRaw) {
-      const legacyRecords = JSON.parse(legacyRaw);
-      if (!Array.isArray(legacyRecords)) throw new Error("invalid_legacy_receituarios");
-      writeReceituariosRowsToSheet_(sheet, legacyRecords);
+      const legacySheet = ss.getSheetByName("receituarios");
+      const legacyRaw = legacySheet ? String(legacySheet.getRange(1, 1).getValue() || "") : "";
+      if (legacyRaw) {
+        const legacyRecords = JSON.parse(legacyRaw);
+        if (!Array.isArray(legacyRecords)) throw new Error("invalid_legacy_receituarios");
+        writeReceituariosRowsToSheet_(sheet, legacyRecords);
+      }
+      SpreadsheetApp.flush();
+      return sheet;
+    } catch (migrationError) {
+      // Uma migração incompleta nunca deve se tornar a fonte oficial.
+      // A aba legada permanece intacta e a próxima leitura poderá tentar novamente.
+      ss.deleteSheet(sheet);
+      throw migrationError;
     }
-    SpreadsheetApp.flush();
-    return sheet;
   } finally {
     if (migrationLock) migrationLock.releaseLock();
   }
